@@ -1,0 +1,43 @@
+# Proposed network segmentation for the single-VPS stack (SEC-18, RSK-12).
+# Status: PROPOSED. Not applied. Opt-in overlay on docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f compose.segmentation.yml <command>
+#
+# Two zones, matching the target environment:
+#   edge     public ingress zone. Caddy and the three services it proxies.
+#   backend  internal zone, no external route (internal: true). PostgreSQL
+#            lives only here, so Caddy cannot reach the database.
+#
+# Every service's network list is replaced (!override). Service names, ports,
+# volumes and environment are unchanged. Applying this recreates the
+# containers' network attachments: an infrastructure change that needs owner
+# authorization. Checked offline by scripts/integration/test_compose_segmentation.py.
+
+services:
+  proxy:
+    networks: !override
+      - edge
+  portal:
+    networks: !override
+      - edge
+      - backend
+  keycloak:
+    networks: !override
+      - edge
+      - backend
+  openbao:
+    networks: !override
+      - edge
+      - backend
+  db:
+    networks: !override
+      - backend
+
+networks:
+  edge:
+    name: perisai_edge
+    driver: bridge
+  backend:
+    name: perisai_backend
+    driver: bridge
+    internal: true

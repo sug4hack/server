@@ -1,0 +1,29 @@
+# VPS test overlay: Caddy only on the VPN address, port 8443, no port 80.
+# Another service (nginx) holds 0.0.0.0:443 on that host and is not touched.
+#
+#   docker compose -f docker-compose.yml -f compose.segmentation.yml \
+#     -f compose.vps-port.yml <command>
+#
+# PERISAI_BIND_IP comes from .env; the render fails when it is unset or empty,
+# so the port is never bound to 0.0.0.0 by mistake. Public URLs carry :8443
+# because browsers keep the port: Keycloak's issuer and Portal's expected
+# issuer must match exactly. Portal still talks to http://keycloak:8080
+# internally. Caddyfile, admin allowlist and CA GET-only rules are unchanged.
+# The realm copy differs from keycloak/realm-perisai.json only in the
+# perisai-portal redirect URI; it is imported only into an empty Keycloak
+# database. Needs Compose 2.24.4 or later (!override). Checked offline by
+# scripts/integration/test_vps_port_overlay.py.
+
+services:
+  proxy:
+    ports: !override
+      - "${PERISAI_BIND_IP:?PERISAI_BIND_IP must be set in .env}:8443:443"
+  keycloak:
+    environment:
+      KC_HOSTNAME: https://sso.perisai.lab:8443
+    volumes: !override
+      - ./keycloak/realm-perisai.vps.json:/opt/keycloak/data/import/realm-perisai.json:ro
+  portal:
+    environment:
+      KC_OIDC_ISSUER: https://sso.perisai.lab:8443/realms/perisai
+      KC_REDIRECT_URI: https://portal.perisai.lab:8443/auth/callback

@@ -1,0 +1,217 @@
+﻿
+name: perisai
+
+x-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ==========================================
+  # DATABASE
+  # ==========================================
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    container_name: perisai-db
+    restart: unless-stopped
+    logging: *bounded-logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD}
+      POSTGRES_DB: postgres
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD}
+      PORTAL_DB_PASSWORD: ${PORTAL_DB_PASSWORD}
+    volumes:
+      - pg:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - perisai-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ==========================================
+  # IDENTITY PROVIDER - KEYCLOAK
+  # ==========================================
+  keycloak:
+    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.2}
+    container_name: perisai-keycloak
+    restart: unless-stopped
+    logging: *bounded-logging
+    command:
+      - start
+      - --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD}
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_HOSTNAME: https://sso.perisai.lab
+      KC_PROXY_HEADERS: xforwarded
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - perisai-net
+    volumes:
+      - ./keycloak/realm-perisai.json:/opt/keycloak/data/import/realm-perisai.json:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -ec 'exec 3<>/dev/tcp/127.0.0.1/9000;
+          printf "GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3;
+          IFS= read -r status <&3;
+          [[ "$$status" == *" 200 "* ]]'
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 45s
+
+  # ==========================================
+  # REGISTRATION AUTHORITY - PORTAL
+  # ==========================================
+  portal:
+    build:
+      context: ./portal
+      dockerfile: Dockerfile
+    container_name: perisai-portal
+    restart: unless-stopped
+    logging: *bounded-logging
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PORTAL_DB_USER: portal
+      PORTAL_DB_PASSWORD: ${PORTAL_DB_PASSWORD}
+      DB_HOST: db
+      DB_PORT: "5432"
+      PORTAL_DB_NAME: portal
+      KC_OIDC_ISSUER: https://sso.perisai.lab/realms/perisai
+      KC_PORTAL_CLIENT_ID: ${KC_PORTAL_CLIENT_ID}
+      KC_PORTAL_CLIENT_SECRET: ${KC_PORTAL_CLIENT_SECRET}
+      KC_REDIRECT_URI: https://portal.perisai.lab/auth/callback
+      SESSION_SECRET: ${SESSION_SECRET}
+      BAO_ADDR: http://openbao:8200
+      BAO_ROLE_ID_FILE: /run/secrets/bao_role_id
+      BAO_SECRET_ID_FILE: /run/secrets/bao_secret_id
+    volumes:
+      - type: bind
+        source: ./secrets/bao_role_id
+        target: /run/secrets/bao_role_id
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/bao_secret_id
+        target: /run/secrets/bao_secret_id
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      db:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      openbao:
+        condition: service_started
+    networks:
+      - perisai-net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+  # ==========================================
+  # CERTIFICATE AUTHORITY - OPENBAO
+  # ==========================================
+  openbao:
+    image: ${OPENBAO_IMAGE:-openbao/openbao:2.7.2}
+    container_name: perisai-openbao
+    restart: unless-stopped
+    logging: *bounded-logging
+    command:
+      - server
+    cap_add:
+      - IPC_LOCK
+    volumes:
+      - ./openbao/config/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - ./openbao/policies:/perisai-policies:ro
+      - bao_data:/openbao/file
+      - bao_logs:/openbao/logs
+    networks:
+      - perisai-net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - BAO_ADDR=http://127.0.0.1:8200 bao status -format=json >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  # ==========================================
+  # REVERSE PROXY - CADDY
+  # ==========================================
+  proxy:
+    image: ${CADDY_IMAGE:-caddy:2}
+    container_name: perisai-caddy
+    restart: unless-stopped
+    logging: *bounded-logging
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      openbao:
+        condition: service_started
+      portal:
+        condition: service_healthy
+    networks:
+      - perisai-net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:2019/config/
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  pg:
+    name: perisai_pg
+
+  bao_data:
+    name: perisai_bao_data
+
+  bao_logs:
+    name: perisai_bao_logs
+
+  caddy_data:
+    name: perisai_caddy_data
+
+  caddy_config:
+    name: perisai_caddy_config
+
+networks:
+  perisai-net:
+    name: perisai_perisai-net
+    driver: bridge
